@@ -116,6 +116,11 @@ final class SystemNotificationManager: ObservableObject {
     func open(_ notification: SystemNotification) async -> Bool {
         let workspace = NSWorkspace.shared
         if let url = notification.url {
+            // A received file is shown in Finder, never opened by itself.
+            if url.isFileURL {
+                workspace.activateFileViewerSelecting([url])
+                return true
+            }
             return workspace.open(url)
         }
         // Press the real banner first so the app opens that exact chat.

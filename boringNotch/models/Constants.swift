@@ -522,6 +522,8 @@ extension Defaults.Keys {
     static let demiffyAllowViewing = Key<Bool>("demiffyAllowViewing", default: true)
     /// …and click, scroll and type into that window.
     static let demiffyAllowControl = Key<Bool>("demiffyAllowControl", default: true)
+    /// A picture of the window in front on demiffy.com/mac while the page is open. Off until asked for.
+    static let demiffySharePicture = Key<Bool>("demiffySharePicture", default: false)
     static let notificationsFromAllApps = Key<Bool>("notificationsFromAllApps", default: false)
     /// Leave the macOS banner in place; the notch only adds a small indicator.
     static let notificationKeepBanner = Key<Bool>("notificationKeepBanner", default: true)

@@ -70,6 +70,9 @@ final class BNLunarBrightnessEvent: NSObject, NSSecureCoding {
     /// Clicks, scrolls or types into one window for demiffy.com's live view.
     /// Replies with a problem, or nil once the events are posted.
     func postWindowInput(_ events: [[String: Any]], pid: Int32, windowFrame: [Double], with reply: @escaping (String?) -> Void)
+    func sleepDisplay()
+    /// Runs the owner's "Do Not Disturb On/Off" shortcut; macOS has no other way to set a Focus.
+    func setDoNotDisturb(_ on: Bool, with reply: @escaping (Bool) -> Void)
     func openNotification(token: String, with reply: @escaping (Bool) -> Void)
     func setKeepNotificationBanners(_ keep: Bool)
     func notificationIconRect(token: String, with reply: @escaping (String) -> Void)

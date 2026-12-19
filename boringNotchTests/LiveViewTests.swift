@@ -46,4 +46,20 @@ final class LiveViewTests: XCTestCase {
             wait(for: [done], timeout: 5)
         }
     }
+
+    func testReceivedFilesStayInDownloadsAndNeverOverwrite() throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        func name(_ input: String) -> String {
+            let url = DemiffyClient.freeURL(in: folder, named: input)
+            XCTAssertEqual(url.deletingLastPathComponent().standardizedFileURL.path, folder.standardizedFileURL.path)
+            return url.lastPathComponent
+        }
+        XCTAssertEqual(name("../../.zshrc"), "-..-.zshrc")
+        XCTAssertEqual(name(".hidden"), "hidden")
+        XCTAssertEqual(name(".."), "File")
+        try Data().write(to: folder.appendingPathComponent("účet.pdf"))
+        XCTAssertEqual(name("účet.pdf"), "účet 2.pdf")
+    }
 }

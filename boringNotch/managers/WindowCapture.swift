@@ -30,6 +30,18 @@ enum WindowCapture {
         return window
     }
 
+    /// One picture of the app's window, for the MacBook drawn on demiffy.com/mac.
+    nonisolated static func picture(bundleID: String) async throws -> Data? {
+        let window = try await findWindow(bundleID: bundleID)
+        let configuration = SCStreamConfiguration()
+        let scale = min(2, 1000 / max(window.frame.width, 1))
+        configuration.width = Int(window.frame.width * scale)
+        configuration.height = Int(window.frame.height * scale)
+        configuration.showsCursor = false
+        let image = try await SCScreenshotManager.captureImage(contentFilter: SCContentFilter(desktopIndependentWindow: window), configuration: configuration)
+        return NSBitmapImageRep(cgImage: image).representation(using: .jpeg, properties: [.compressionFactor: 0.55])
+    }
+
     private nonisolated static func score(_ window: SCWindow) -> CGFloat {
         window.frame.width * window.frame.height * (window.isOnScreen ? 10 : 1)
     }

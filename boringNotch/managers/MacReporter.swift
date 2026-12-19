@@ -10,6 +10,7 @@
 
 import AppKit
 import Combine
+import CryptoKit
 import Defaults
 import ScreenCaptureKit
 
@@ -32,6 +33,10 @@ final class MacReporter {
     /// Someone has the Mac page open; the server says so in its reply.
     private var live = false
     private var uploadedIcons = Set<String>()
+    /// The album art last prepared for the site, so it's only converted once.
+    private var artwork: (image: NSImage, id: String, jpeg: Data)?
+    private var lastPicture: (digest: SHA256.Digest, at: Date)?
+    private var keepAwake: (activity: NSObjectProtocol, until: Date, timer: Task<Void, Never>)?
     private var viewTask: Task<Void, Never>?
     private var currentViewID: String?
     private var viewSocket: URLSessionWebSocketTask?
@@ -53,17 +58,24 @@ final class MacReporter {
 
     func start() {
         guard reportTask == nil else { return }
+        startReporting(after: 0)
+        pollTask = Task { [weak self] in await self?.pollLoop() }
+        observe()
+    }
+
+    private func startReporting(after delay: Double) {
+        reportTask?.cancel()
         reportTask = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(delay))
             while !Task.isCancelled {
                 await self?.report()
                 try? await Task.sleep(for: .seconds(self?.live == true ? 5 : 60))
             }
         }
-        pollTask = Task { [weak self] in await self?.pollLoop() }
-        observe()
     }
 
     func stop() {
+        setKeepAwake(minutes: 0)
         reportTask?.cancel()
         pollTask?.cancel()
         pendingReport?.cancel()
@@ -107,6 +119,7 @@ final class MacReporter {
         let music = MusicManager.shared
         music.$songTitle.removeDuplicates().dropFirst()
             .merge(with: music.$isPlaying.removeDuplicates().dropFirst().map { _ in "" })
+            .merge(with: music.$albumArt.removeDuplicates { $0 === $1 }.dropFirst().map { _ in "" })
             .sink { _ in Task { @MainActor in MacReporter.shared.reportSoon() } }
             .store(in: &cancellables)
         BatteryStatusViewModel.shared.$isPluggedIn.removeDuplicates().dropFirst()
@@ -130,8 +143,16 @@ final class MacReporter {
         guard client.canCallServer, Defaults[.demiffyReportMac] else { return }
         do {
             let reply = try await client.postJSON("notch/report", body: await snapshot(sleeping: sleeping))
+            let wasLive = live
             live = reply["live"] as? Bool ?? false
             if let missing = reply["needIcons"] as? [String] { await uploadIcons(missing) }
+            if reply["needArtwork"] as? Bool == true, let artwork {
+                try? await client.postJSON("notch/artwork", body: ["id": artwork.id, "jpeg": artwork.jpeg.base64EncodedString()])
+            }
+            if live { await sendPicture() }
+            // The page was just opened: don't sit out the rest of the minute. Last,
+            // because this may be running inside the task it replaces.
+            if live, !wasLive { startReporting(after: 5) }
         } catch {
             client.noteRejection(error)
         }
@@ -173,6 +194,9 @@ final class MacReporter {
             }
             body["network"] = network
             if let details = extras["battery"] { body["battery"] = details }
+            var controls: [String: Any] = ["focus": extras["focus"] as? Bool ?? false, "picture": sharesPicture]
+            if let keepAwake { controls["keepAwakeUntil"] = keepAwake.until.timeIntervalSince1970 * 1000 }
+            body["controls"] = controls
             if Defaults[.demiffyShareActivity], let processes = extras["processes"] { body["processes"] = processes }
         }
 
@@ -184,6 +208,9 @@ final class MacReporter {
                 "album": music.album,
                 "app": music.bundleIdentifier.flatMap(Self.appName) ?? "",
                 "playing": music.isPlaying,
+                "positionS": music.estimatedPlaybackPosition(),
+                "durationS": music.songDuration,
+                "artworkId": artworkID() ?? "",
             ] as [String: Any]
         }
         if Defaults[.demiffyShareActivity] {
@@ -196,6 +223,40 @@ final class MacReporter {
             }
         }
         return body
+    }
+
+    // MARK: - Pictures
+
+    private var sharesPicture: Bool { Defaults[.demiffySharePicture] && Defaults[.demiffyShareActivity] }
+
+    /// The current album art as a small JPEG, named after its contents.
+    private func artworkID() -> String? {
+        let music = MusicManager.shared
+        guard !music.usingAppIconForArtwork, music.albumArt !== defaultImage else { return nil }
+        if artwork?.image !== music.albumArt {
+            artwork = Self.bitmap(music.albumArt, side: 320)?.representation(using: .jpeg, properties: [.compressionFactor: 0.8]).map {
+                (music.albumArt, Self.hex(SHA256.hash(data: $0)), $0)
+            }
+        }
+        return artwork?.id
+    }
+
+    private static func hex(_ digest: SHA256.Digest) -> String {
+        digest.prefix(8).map { String(format: "%02x", $0) }.joined()
+    }
+
+    /// The window in front, while the page is open. Not during a live view
+    /// (that already shows it), never while locked, and only when switched on.
+    private func sendPicture() async {
+        guard sharesPicture, !isLocked, currentViewID == nil,
+              let bundleID = NSWorkspace.shared.frontmostApplication?.bundleIdentifier,
+              let jpeg = try? await WindowCapture.picture(bundleID: bundleID),
+              sharesPicture, !isLocked else { return }
+        // Unchanged: the site keeps the last one for half a minute.
+        let digest = SHA256.hash(data: jpeg)
+        if let last = lastPicture, last.digest == digest, Date().timeIntervalSince(last.at) < 15 { return }
+        let body = ["bundleId": bundleID, "jpeg": jpeg.base64EncodedString()]
+        if (try? await client.postJSON("notch/snapshot", body: body)) != nil { lastPicture = (digest, Date()) }
     }
 
     /// Share of CPU time spent busy since the previous report, across all cores.
@@ -285,14 +346,24 @@ final class MacReporter {
     }
 
     private static func png(_ image: NSImage, side: Int) -> Data? {
+        bitmap(image, side: side)?.representation(using: .png, properties: [:])
+    }
+
+    /// A square of the image's middle.
+    private static func bitmap(_ image: NSImage, side: Int) -> NSBitmapImageRep? {
         guard let bitmap = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: side, pixelsHigh: side, bitsPerSample: 8,
                                             samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB,
                                             bytesPerRow: 0, bitsPerPixel: 0) else { return nil }
         NSGraphicsContext.saveGraphicsState()
         NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: bitmap)
-        image.draw(in: NSRect(x: 0, y: 0, width: side, height: side))
+        let crop = min(image.size.width, image.size.height)
+        image.draw(
+            in: NSRect(x: 0, y: 0, width: side, height: side),
+            from: NSRect(x: (image.size.width - crop) / 2, y: (image.size.height - crop) / 2, width: crop, height: crop),
+            operation: .copy, fraction: 1
+        )
         NSGraphicsContext.restoreGraphicsState()
-        return bitmap.representation(using: .png, properties: [:])
+        return bitmap
     }
 
     private static func hardwareModel() -> String? {
@@ -565,6 +636,40 @@ final class MacReporter {
         Log.app.info("lock: SACLockScreenImmediate -> \(result, privacy: .public)")
     }
 
+    /// Stops idle sleep for a while (0 ends it). The display may still turn off,
+    /// and closing the lid still sleeps the Mac.
+    private func setKeepAwake(minutes: Double) {
+        if let current = keepAwake {
+            current.timer.cancel()
+            ProcessInfo.processInfo.endActivity(current.activity)
+            keepAwake = nil
+        }
+        guard minutes > 0 else { return }
+        let activity = ProcessInfo.processInfo.beginActivity(options: .idleSystemSleepDisabled, reason: "Keep awake from demiffy.com")
+        let timer = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(minutes * 60))
+            guard !Task.isCancelled else { return }
+            self?.setKeepAwake(minutes: 0)
+            self?.reportSoon()
+        }
+        keepAwake = (activity, Date().addingTimeInterval(minutes * 60), timer)
+    }
+
+    private func receiveFile(commandID: String, sendID: String, name: String) async {
+        var body = ["sendId": sendID]
+        do {
+            let file = try await client.downloadIncoming(commandID: commandID, named: name)
+            SystemNotificationManager.shared.present(SystemNotification(
+                id: commandID, appName: "Demiffy", bundleID: nil, title: "File from demiffy.com", subtitle: nil,
+                body: "\(file.lastPathComponent) is in Downloads", receivedAt: Date(), iconAsset: "DemiffyLogo", url: file
+            ))
+        } catch {
+            Log.app.error("demiffy: file didn't arrive: \(error.localizedDescription, privacy: .public)")
+            body["error"] = error.localizedDescription
+        }
+        _ = try? await client.postJSON("notch/received", body: body)
+    }
+
     private func pollLoop() async {
         while !Task.isCancelled {
             // Not set up, switched off, or the token was rejected: idle until
@@ -606,13 +711,34 @@ final class MacReporter {
             MusicManager.shared.togglePlay()
         case "findSound":
             Task {
-                for _ in 0..<6 {
-                    NSSound(named: "Sosumi")?.play()
-                    try? await Task.sleep(for: .milliseconds(900))
+                for _ in 0..<4 {
+                    NSSound(named: "Hero")?.play()
+                    try? await Task.sleep(for: .milliseconds(1600))
                 }
             }
+        case "nextTrack":
+            MusicManager.shared.nextTrack()
+        case "previousTrack":
+            MusicManager.shared.previousTrack()
         case "lock":
             lockScreen()
+        case "sleepDisplay":
+            XPCHelperClient.shared.sleepDisplay()
+        case "keepAwake":
+            guard let minutes = command["minutes"] as? Double else { return }
+            setKeepAwake(minutes: minutes)
+        case "setFocus":
+            guard let on = command["on"] as? Bool else { return }
+            Task {
+                if !(await XPCHelperClient.shared.setDoNotDisturb(on)) { Log.app.error("demiffy: the Do Not Disturb shortcut failed") }
+            }
+        case "openUrl":
+            guard let url = (command["url"] as? String).flatMap(URL.init(string:)), ["http", "https"].contains(url.scheme?.lowercased()) else { return }
+            NSWorkspace.shared.open(url)
+        case "receiveFile":
+            guard let id = command["id"] as? String, let sendID = command["sendId"] as? String, let name = command["name"] as? String else { return }
+            Task { await self.receiveFile(commandID: id, sendID: sendID, name: name) }
+            return
         case "search":
             guard let searchId = command["searchId"] as? String, let query = command["query"] as? String else { return }
             Task { await self.answerSearch(searchId: searchId, query: query) }

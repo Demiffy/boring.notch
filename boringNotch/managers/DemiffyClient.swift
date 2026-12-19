@@ -155,6 +155,40 @@ final class DemiffyClient: ObservableObject {
         return (try? JSONSerialization.jsonObject(with: data) as? [String: Any]) ?? [:]
     }
 
+    /// Downloads a file the owner sent from demiffy.com/mac into Downloads.
+    func downloadIncoming(commandID: String, named name: String) async throws -> URL {
+        var request = try request("notch/incoming/\(commandID)")
+        request.timeoutInterval = 600
+        let (temporary, response) = try await URLSession.shared.download(for: request)
+        defer { try? FileManager.default.removeItem(at: temporary) }
+        guard (response as? HTTPURLResponse)?.statusCode == 200 else {
+            try Self.check((try? Data(contentsOf: temporary)) ?? Data(), response)
+            throw DemiffyError("The file didn't arrive")
+        }
+        let folder = try FileManager.default.url(for: .downloadsDirectory, in: .userDomainMask, appropriateFor: nil, create: true)
+            .resolvingSymlinksInPath()
+        let target = Self.freeURL(in: folder, named: name)
+        try FileManager.default.moveItem(at: temporary, to: target)
+        return target
+    }
+
+    /// "photo.jpg", or "photo 2.jpg" when taken. The name came over the network:
+    /// it can't leave the folder or hide itself.
+    nonisolated static func freeURL(in folder: URL, named name: String) -> URL {
+        var safe = name.components(separatedBy: CharacterSet(charactersIn: "/:\\").union(.controlCharacters)).joined(separator: "-")
+        while safe.hasPrefix(".") { safe.removeFirst() }
+        if safe.isEmpty { safe = "File" }
+        let plain = folder.appendingPathComponent(safe)
+        let base = plain.deletingPathExtension().lastPathComponent, ext = plain.pathExtension
+        var candidate = plain
+        var number = 2
+        while FileManager.default.fileExists(atPath: candidate.path) {
+            candidate = folder.appendingPathComponent(ext.isEmpty ? "\(base) \(number)" : "\(base) \(number).\(ext)")
+            number += 1
+        }
+        return candidate
+    }
+
     /// The Mac's end of a live window view: frames go out, clicks and keys come in.
     func viewSocket(viewID: String) throws -> URLSessionWebSocketTask {
         var request = try request("notch/view-ws")

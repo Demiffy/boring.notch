@@ -397,6 +397,22 @@ final class XPCHelperClient: NSObject, ObservableObject {
         }
     }
 
+    func sleepDisplay() {
+        send { $0.sleepDisplay() }
+    }
+
+    func setDoNotDisturb(_ on: Bool) async -> Bool {
+        do {
+            let service = ensureRemoteService()
+            return try await service.withContinuation { service, continuation in
+                service.setDoNotDisturb(on) { continuation.resume(returning: $0) }
+            }
+        } catch {
+            lastError = .transport(underlying: error)
+            return false
+        }
+    }
+
     /// Returns a problem to show on the website, or nil when the input was posted.
     func postWindowInput(_ events: [[String: Any]], pid: Int32, windowFrame: CGRect) async -> String? {
         do {

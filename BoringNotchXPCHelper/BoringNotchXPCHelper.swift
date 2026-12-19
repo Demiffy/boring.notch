@@ -245,7 +245,7 @@ class BoringNotchXPCHelper: NSObject, BoringNotchXPCHelperProtocol {
 
     @objc func systemExtras(with reply: @escaping ([String: Any]) -> Void) {
         DispatchQueue.global(qos: .utility).async {
-            var extras: [String: Any] = ["processes": Self.topProcesses()]
+            var extras: [String: Any] = ["processes": Self.topProcesses(), "focus": Self.hasFocusShortcuts()]
             if let battery = Self.batteryDetails() { extras["battery"] = battery }
             if let wifi = CWWiFiClient.shared().interface(), wifi.powerOn() {
                 var info: [String: Any] = ["rssi": wifi.rssiValue(), "noise": wifi.noiseMeasurement(), "txRate": wifi.transmitRate()]
@@ -299,19 +299,41 @@ class BoringNotchXPCHelper: NSObject, BoringNotchXPCHelperProtocol {
     }
 
     private static func mdfind(_ arguments: [String]) -> [String] {
+        // A broad query can list thousands of files; stop waiting after 4 s.
+        Array(run("/usr/bin/mdfind", arguments, seconds: 4).lines.prefix(2000))
+    }
+
+    private static func run(_ tool: String, _ arguments: [String], seconds: Double) -> (ok: Bool, lines: [String]) {
         let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/mdfind")
+        process.executableURL = URL(fileURLWithPath: tool)
         process.arguments = arguments
         let pipe = Pipe()
         process.standardOutput = pipe
         process.standardError = FileHandle.nullDevice
-        guard (try? process.run()) != nil else { return [] }
-        // A broad query can list thousands of files; stop waiting after 4 s.
-        let deadline = DispatchTime.now() + 4
-        DispatchQueue.global().asyncAfter(deadline: deadline) { if process.isRunning { process.terminate() } }
+        guard (try? process.run()) != nil else { return (false, []) }
+        DispatchQueue.global().asyncAfter(deadline: .now() + seconds) { if process.isRunning { process.terminate() } }
         let data = pipe.fileHandleForReading.readDataToEndOfFile()
         process.waitUntilExit()
-        return String(decoding: data, as: UTF8.self).split(separator: "\n").prefix(2000).map(String.init)
+        return (process.terminationStatus == 0, String(decoding: data, as: UTF8.self).split(separator: "\n").map(String.init))
+    }
+
+    // MARK: - Display and Do Not Disturb (demiffy.com/mac)
+
+    @objc func sleepDisplay() {
+        DispatchQueue.global().async { _ = Self.run("/usr/bin/pmset", ["displaysleepnow"], seconds: 5) }
+    }
+
+    private static let focusShortcuts = (on: "Do Not Disturb On", off: "Do Not Disturb Off")
+
+    @objc func setDoNotDisturb(_ on: Bool, with reply: @escaping (Bool) -> Void) {
+        DispatchQueue.global().async {
+            reply(Self.run("/usr/bin/shortcuts", ["run", on ? Self.focusShortcuts.on : Self.focusShortcuts.off], seconds: 15).ok)
+        }
+    }
+
+    private static func hasFocusShortcuts() -> Bool {
+        let names = Set(run("/usr/bin/shortcuts", ["list"], seconds: 4).lines)
+        return names.contains(focusShortcuts.on) && names.contains(focusShortcuts.off)
     }
 
     private static func describe(_ path: String) -> [String: Any]? {

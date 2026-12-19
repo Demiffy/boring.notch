@@ -90,6 +90,11 @@ struct DemiffySettingsView: View {
                     Text("Include the app in front and lock state")
                 }
                 .disabled(!reportMac)
+                Defaults.Toggle(key: .demiffySharePicture) {
+                    Text("Show a picture of the window in front")
+                    Text("Only while the Mac page is open and this Mac is unlocked. It's never saved.")
+                }
+                .disabled(!reportMac || !Defaults[.demiffyShareActivity])
                 Defaults.Toggle(key: .demiffyAllowViewing) {
                     Text("Let the website view an app's window")
                 }
@@ -102,10 +107,13 @@ struct DemiffySettingsView: View {
                 Text("This Mac")
             } footer: {
                 HStack(spacing: 4) {
-                    Text("Battery, CPU, memory and disk every minute, and remote actions (message, play/pause, sound, lock) from")
+                    Text("Battery, CPU, memory and disk every minute, and remote actions (messages, music, files to Downloads, lock…) from")
                     Link("demiffy.com/mac", destination: URL(string: "https://demiffy.com/mac")!)
                 }
                 .font(.caption)
+                Text("Do Not Disturb buttons need two shortcuts in the Shortcuts app, named “Do Not Disturb On” and “Do Not Disturb Off”, each with one Set Focus action.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
             }
 
             Section {
