@@ -24,7 +24,9 @@ final class MacReporter {
     private var observers: [NSObjectProtocol] = []
     private var cancellables = Set<AnyCancellable>()
 
-    private var isLocked = false
+    private var isLocked = false {
+        didSet { viewStream?.setPaused(isLocked) }
+    }
     private var lastCPUTicks: (used: UInt64, total: UInt64)?
     private var lastNetwork: (at: Date, counters: [String: (rx: UInt32, tx: UInt32)])?
     /// Someone has the Mac page open; the server says so in its reply.
@@ -34,13 +36,12 @@ final class MacReporter {
     private var currentViewID: String?
     private var viewSocket: URLSessionWebSocketTask?
     private var viewStream: WindowStream?
-    /// Only the newest frame waits to go out; older ones are skipped.
-    private var pendingFrame: Data?
-    /// Frames the page hasn't acknowledged yet. Sending only when this is low
-    /// keeps the picture current on a slow link instead of queueing seconds of it.
-    private var framesInFlight = 0
-    private var lastAckAt = Date.distantPast
-    private var viewStats = (frames: 0, bytes: 0, started: Date())
+    /// The page said it can decode H.264; otherwise it gets JPEGs.
+    private var viewUsesVideo = false
+    /// Input waiting for the helper. Handled apart from the socket, so a slow
+    /// click never holds up the acknowledgements that keep the picture moving.
+    private var waitingInput: [[String: Any]] = []
+    private var inputBusy = false
     private var sentMeta: [String: String] = [:]
     private var viewTitle: String?
     private var viewProblem: String?
@@ -370,10 +371,19 @@ final class MacReporter {
                 }
                 guard case .string(let text) = message,
                       let json = try? JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String: Any] else { continue }
-                if json["type"] as? String == "ack" {
-                    self?.frameAcknowledged()
-                } else if json["type"] as? String == "input", let events = json["events"] as? [[String: Any]] {
-                    await self?.applyInput(viewID: viewID, events: events)
+                guard let self, self.currentViewID == viewID else { break }
+                switch json["type"] as? String {
+                case "ack":
+                    self.viewStream?.acknowledge()
+                case "hello":
+                    self.viewUsesVideo = json["video"] as? Bool == true
+                    self.viewStream?.setVideo(self.viewUsesVideo)
+                case "ping":
+                    if let t = json["t"] as? Double { socket.send(.string("{\"type\":\"pong\",\"t\":\(t)}")) { _ in } }
+                case "input":
+                    if let events = json["events"] as? [[String: Any]] { self.enqueueInput(events) }
+                default:
+                    break
                 }
             }
             watcher.cancel()
@@ -382,21 +392,19 @@ final class MacReporter {
     }
 
     private func stopViewing() {
-        if currentViewID != nil, viewStats.frames > 0 {
-            let seconds = max(1, Date().timeIntervalSince(viewStats.started))
-            Log.app.info("view: sent \(self.viewStats.frames) frames in \(Int(seconds)) s, \(self.viewStats.bytes / self.viewStats.frames / 1024) KB each")
-        }
         viewTask?.cancel()
         viewSocket?.cancel(with: .goingAway, reason: nil)
-        if let stream = viewStream { Task { await stream.stop() } }
+        if let stream = viewStream {
+            stream.setPaused(true)
+            Task { await stream.stop() }
+        }
         viewTask = nil
         viewSocket = nil
         viewStream = nil
         currentViewID = nil
         viewedWindow = nil
-        pendingFrame = nil
-        framesInFlight = 0
-        viewStats = (0, 0, Date())
+        viewUsesVideo = false
+        waitingInput = []
         sentMeta = [:]
         viewTitle = nil
         viewProblem = nil
@@ -425,12 +433,14 @@ final class MacReporter {
                     if let stream = viewStream {
                         await stream.follow(window)
                     } else {
-                        let stream = WindowStream { jpeg in
-                            Task { @MainActor in MacReporter.shared.deliverFrame(jpeg, viewID: viewID) }
-                        }
+                        guard let socket = viewSocket else { return }
+                        // Starts paused; nothing goes out until it's known to be wanted.
+                        let stream = WindowStream(video: viewUsesVideo) { frame in socket.send(.data(frame)) { _ in } }
                         try await stream.start(window)
                         guard currentViewID == viewID else { return await stream.stop() }
                         viewStream = stream
+                        stream.setVideo(viewUsesVideo)
+                        stream.setPaused(isLocked)
                     }
                 } catch {
                     problem = error.localizedDescription
@@ -439,41 +449,14 @@ final class MacReporter {
             }
             if problem != nil, let stream = viewStream {
                 viewStream = nil
+                stream.setPaused(true)
                 await stream.stop()
             }
             viewProblem = problem
             sendViewMeta()
-            // An acknowledgement lost on the way mustn't stall the picture for good.
-            if framesInFlight > 0, Date().timeIntervalSince(lastAckAt) > 4 {
-                framesInFlight = 0
-                pumpFrames()
-            }
+            viewStream?.recoverIfStalled()
             try? await Task.sleep(for: .seconds(2))
         }
-    }
-
-    private func deliverFrame(_ jpeg: Data, viewID: String) {
-        guard viewID == currentViewID, !isLocked else { return }
-        pendingFrame = jpeg
-        pumpFrames()
-    }
-
-    /// At most two frames the page hasn't confirmed; whatever arrives meanwhile
-    /// replaces the one waiting, so the next frame sent is always the newest.
-    private func pumpFrames() {
-        guard framesInFlight < 2, let frame = pendingFrame, let socket = viewSocket else { return }
-        pendingFrame = nil
-        if framesInFlight == 0 { lastAckAt = Date() }
-        framesInFlight += 1
-        viewStats.frames += 1
-        viewStats.bytes += frame.count
-        socket.send(.data(frame)) { _ in }
-    }
-
-    private func frameAcknowledged() {
-        framesInFlight = max(0, framesInFlight - 1)
-        lastAckAt = Date()
-        pumpFrames()
     }
 
     /// Title and problems for the page, sent only when they change.
@@ -486,6 +469,36 @@ final class MacReporter {
               let json = try? JSONSerialization.data(withJSONObject: meta) else { return }
         sentMeta = meta
         socket.send(.string(String(decoding: json, as: UTF8.self))) { _ in }
+    }
+
+    private func enqueueInput(_ events: [[String: Any]]) {
+        waitingInput = Self.mergingScrolls(waitingInput + events)
+        guard !inputBusy else { return }
+        inputBusy = true
+        Task {
+            while !waitingInput.isEmpty, let viewID = currentViewID {
+                let events = waitingInput
+                waitingInput = []
+                await applyInput(viewID: viewID, events: events)
+            }
+            inputBusy = false
+        }
+    }
+
+    /// Scrolls that piled up in a row become one, so the Mac catches up at once
+    /// instead of replaying them. Order against clicks and keys is kept.
+    nonisolated static func mergingScrolls(_ events: [[String: Any]]) -> [[String: Any]] {
+        var merged: [[String: Any]] = []
+        for var event in events {
+            if event["type"] as? String == "scroll", let last = merged.last, last["type"] as? String == "scroll" {
+                for axis in ["dx", "dy"] {
+                    event[axis] = (last[axis] as? Double ?? 0) + (event[axis] as? Double ?? 0)
+                }
+                merged.removeLast()
+            }
+            merged.append(event)
+        }
+        return merged
     }
 
     /// Clicks, scrolls and keys from the website, only into the window being

@@ -332,22 +332,54 @@ class BoringNotchXPCHelper: NSObject, BoringNotchXPCHelperProtocol {
     // MARK: - Remote input (demiffy.com live view)
 
     /// Brings the window to the front, then posts each event at its spot.
-    /// Clicks and scrolls put the pointer back where it was afterwards, so
-    /// someone at the Mac only sees it jump for a moment.
+    /// The pointer goes back where it was once the input pauses.
     @objc func postWindowInput(_ events: [[String: Any]], pid: Int32, windowFrame: [Double], with reply: @escaping (String?) -> Void) {
         guard AXIsProcessTrusted() else { return reply("The notch's helper doesn't have Accessibility access") }
         guard windowFrame.count == 4, NSRunningApplication(processIdentifier: pid) != nil else { return reply("The window is gone") }
         let frame = CGRect(x: windowFrame[0], y: windowFrame[1], width: windowFrame[2], height: windowFrame[3])
-        DispatchQueue.global(qos: .userInteractive).async {
-            if Self.bringToFront(pid: pid, frame: frame) { usleep(150_000) }
+        Self.inputQueue.async {
+            // Asking the app takes a few ms, so a run of scrolls asks only now and
+            // then. Clicks and keys always ask: they must not land in another app.
+            let onlyScrolls = events.allSatisfy { $0["type"] as? String == "scroll" }
+            if !onlyScrolls || Self.frontCheck.pid != pid || Date().timeIntervalSince(Self.frontCheck.at) > 0.5 {
+                if Self.bringToFront(pid: pid, frame: frame) { usleep(150_000) }
+                Self.frontCheck = (pid, Date())
+            }
             for event in events { Self.post(event, in: frame) }
             reply(nil)
         }
     }
 
+    private static let inputQueue = DispatchQueue(label: "boringNotch.remoteInput", qos: .userInteractive)
+    // Only touched on inputQueue.
+    nonisolated(unsafe) private static var frontCheck: (pid: pid_t, at: Date) = (0, .distantPast)
+    nonisolated(unsafe) private static var pointerHome: CGPoint?
+    nonisolated(unsafe) private static var pointerRestore: DispatchWorkItem?
+
+    /// Remembers where the pointer was before remote input moved it, and puts it
+    /// back after a short pause, unless someone at the Mac has moved it since.
+    private static func borrowPointer(for point: CGPoint) {
+        pointerRestore?.cancel()
+        if pointerHome == nil { pointerHome = CGEvent(source: nil)?.location }
+        let restore = DispatchWorkItem {
+            defer { pointerHome = nil }
+            guard let home = pointerHome, let here = CGEvent(source: nil)?.location,
+                  hypot(here.x - point.x, here.y - point.y) < 3 else { return }
+            CGWarpMouseCursorPosition(home)
+        }
+        pointerRestore = restore
+        inputQueue.asyncAfter(deadline: .now() + 0.35, execute: restore)
+    }
+
+    private static func keepPointer() {
+        pointerRestore?.cancel()
+        pointerHome = nil
+    }
+
     /// Returns true when something had to move (the caller waits for it).
     private static func bringToFront(pid: pid_t, frame: CGRect) -> Bool {
         let app = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(app, 0.5) // a hung app mustn't hold up input for seconds
         var frontmost: CFTypeRef?
         AXUIElementCopyAttributeValue(app, kAXFrontmostAttribute as CFString, &frontmost)
         var windowsValue: CFTypeRef?
@@ -382,22 +414,21 @@ class BoringNotchXPCHelper: NSObject, BoringNotchXPCHelperProtocol {
         switch event["type"] as? String {
         case "click":
             let right = event["button"] as? String == "right"
-            let back = CGEvent(source: nil)?.location
             let count = Int64(event["count"] as? Int ?? 1)
+            // Menus and double-clicks need the pointer to stay.
+            if count == 1, !right { borrowPointer(for: point) } else { keepPointer() }
             for type: CGEventType in right ? [.rightMouseDown, .rightMouseUp] : [.leftMouseDown, .leftMouseUp] {
                 let mouse = CGEvent(mouseEventSource: nil, mouseType: type, mouseCursorPosition: point, mouseButton: right ? .right : .left)
                 mouse?.setIntegerValueField(.mouseEventClickState, value: count)
                 mouse?.post(tap: .cghidEventTap)
             }
-            if let back, count == 1, !right { usleep(30_000); CGWarpMouseCursorPosition(back) }
         case "scroll":
-            let back = CGEvent(source: nil)?.location
+            borrowPointer(for: point)
             CGWarpMouseCursorPosition(point)
             let scroll = CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 2,
                                  wheel1: Int32(-(event["dy"] as? Double ?? 0)), wheel2: Int32(-(event["dx"] as? Double ?? 0)), wheel3: 0)
             scroll?.location = point
             scroll?.post(tap: .cghidEventTap)
-            if let back { usleep(30_000); CGWarpMouseCursorPosition(back) }
         case "text":
             for character in (event["text"] as? String ?? "") {
                 let units = Array(String(character).utf16)
